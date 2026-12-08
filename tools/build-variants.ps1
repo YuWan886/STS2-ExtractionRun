@@ -16,13 +16,13 @@
   the mods folder and the support DLLs (0Harmony / System.IO.Hashing / GodotSharp).
 
 .PARAMETER Versions
-  Optional filter: only build these compat targets (e.g. "0.107.1"). Empty = all snapshots.
+  Optional filter. By default build all snapshots, including the required stable and beta targets.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File tools/build-variants.ps1
 
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File tools/build-variants.ps1 -Versions 0.107.1
+  powershell -ExecutionPolicy Bypass -File tools/build-variants.ps1 -Versions 0.111.1,0.114.0
 #>
 param(
     [Parameter(Mandatory = $false)][string]$ApiRoot = 'F:\sts2-mod\sts2-versions',
@@ -63,12 +63,16 @@ if (-not (Test-Path $Sts2DataDir)) {
 }
 
 # ── Discover snapshots ────────────────────────────────────────────
-$snapshots = Get-ChildItem -Directory $ApiRoot | Where-Object { Test-Path (Join-Path $_.FullName 'sts2.dll') } | Sort-Object Name
+$snapshots = @(Get-ChildItem -Directory $ApiRoot | Where-Object { Test-Path (Join-Path $_.FullName 'sts2.dll') } | Sort-Object { [version]$_.Name })
 if ($Versions.Count -gt 0) {
-    $snapshots = $snapshots | Where-Object { $Versions -contains $_.Name }
+    $required = $Versions -split ','
+    $snapshots = @($snapshots | Where-Object { $required -contains $_.Name })
+} else {
+    $required = @('0.111.1', '0.114.0')
 }
-if ($snapshots.Count -eq 0) {
-    throw "No matching <version>/sts2.dll snapshots found under $ApiRoot" + $(if ($Versions.Count -gt 0) { " for: $($Versions -join ', ')" } else { '' })
+$missing = @($required | Where-Object { $snapshots.Name -notcontains $_ })
+if ($missing.Count -gt 0) {
+    throw "Missing required sts2.dll snapshot(s) under ${ApiRoot}: $($missing -join ', ')"
 }
 
 Write-Host "Snapshots: $($snapshots.Name -join ', ')"
@@ -88,7 +92,8 @@ try {
         New-Item -ItemType Directory -Force -Path $verDataDir | Out-Null
         Copy-Item -Force (Join-Path $ver.FullName 'sts2.dll') (Join-Path $verDataDir 'sts2.dll')
         foreach ($f in $supportFiles) {
-            $src = Join-Path $Sts2DataDir $f
+            $src = Join-Path $ver.FullName $f
+            if (-not (Test-Path $src)) { $src = Join-Path $Sts2DataDir $f }
             if (Test-Path $src) { Copy-Item -Force $src (Join-Path $verDataDir $f) }
         }
     }
@@ -105,7 +110,8 @@ try {
         Write-Host "Building content variant $($ver.Name) ..."
         # BuildProjectReferences=false: the loader was already built above (oldest snapshot);
         # PckPackerEnabled=false: the shared .pck is produced by the normal dev build, not here.
-        & dotnet build $contentProj -c $Configuration `
+        & dotnet build $contentProject -c $Configuration `
+            "/p:Sts2Path=$Sts2Path" `
             "/p:Sts2DataDir=$verDataDir" `
             "/p:VariantTarget=$($ver.Name)" `
             "/p:BuildProjectReferences=false" `

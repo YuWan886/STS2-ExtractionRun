@@ -6,6 +6,7 @@ using HarmonyLib;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Multiplayer;
+using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Multiplayer.Game.Lobby;
 using MegaCrit.Sts2.Core.Nodes.Screens.CharacterSelect;
 using MegaCrit.Sts2.Core.Nodes.Screens.MainMenu;
@@ -55,20 +56,21 @@ internal static class ExtractionReconnectCompat
 
         try
         {
-            MethodInfo? gameModeGetter = AccessTools.PropertyGetter(typeof(LoadRunLobby), nameof(LoadRunLobby.GameMode));
             MethodInfo? startHostAsync = AccessTools.Method(typeof(NMultiplayerSubmenu), "StartHostAsync");
             AsyncStateMachineAttribute? stateMachine = startHostAsync?.GetCustomAttribute<AsyncStateMachineAttribute>();
             MethodInfo? startHostMoveNext = stateMachine?.StateMachineType.GetMethod("MoveNext", AnyStatic | BindingFlags.Instance);
 
-            if (gameModeGetter == null || startHostMoveNext == null)
+            if (startHostMoveNext == null)
             {
                 Entry.Logger.Warn("ExtractionReconnectCompat: base resume targets unavailable; keeping the game's default resume screen.");
                 return;
             }
 
+#if !STS2_API_0_113_OR_LATER
             harmony.Patch(
-                gameModeGetter,
+                AccessTools.PropertyGetter(typeof(LoadRunLobby), nameof(LoadRunLobby.GameMode)),
                 prefix: new HarmonyMethod(typeof(ExtractionReconnectCompat), nameof(LoadRunLobbyGameModePrefix)));
+#endif
             harmony.Patch(
                 startHostMoveNext,
                 transpiler: new HarmonyMethod(typeof(ExtractionReconnectCompat), nameof(StartHostAsyncTranspiler)));
@@ -108,6 +110,22 @@ internal static class ExtractionReconnectCompat
         }
     }
 
+#if STS2_API_0_113_OR_LATER
+    // The client now derives its screen from the save in the join response. Only change the loaded-lobby route.
+    [HarmonyPatch(typeof(JoinFlow), nameof(JoinFlow.Begin))]
+    private static class LoadJoinResultPatch
+    {
+        private static async Task<JoinResult> Postfix(Task<JoinResult> __result)
+        {
+            JoinResult result = await __result;
+            if (result.isCustom && result.loadJoinResponse is { } response && IsExtractionRun(response.serializableRun))
+            {
+                result.isCustom = false;
+            }
+            return result;
+        }
+    }
+#else
     /// <summary>For a reconnect handshake, report Standard so the peer opens NMultiplayerLoadGameScreen.</summary>
     private static bool LoadRunLobbyGameModePrefix(LoadRunLobby __instance, ref GameMode __result)
     {
@@ -119,16 +137,22 @@ internal static class ExtractionReconnectCompat
         __result = GameMode.Standard;
         return false;
     }
+#endif
 
     /// <summary>Changes only the base game's host-side screen branch; the SerializableRun is not mutated.</summary>
     private static IEnumerable<CodeInstruction> StartHostAsyncTranspiler(IEnumerable<CodeInstruction> instructions)
     {
-        MethodInfo? gameModeGetter = AccessTools.PropertyGetter(typeof(SerializableRun), nameof(SerializableRun.GameMode));
+#if STS2_API_0_113_OR_LATER
+        MethodInfo routeGetter = AccessTools.PropertyGetter(typeof(SerializableRun), nameof(SerializableRun.IsCustomGame));
+        MethodInfo replacement = AccessTools.Method(typeof(ExtractionReconnectCompat), nameof(UseCustomResumeScreen))!;
+#else
+        MethodInfo routeGetter = AccessTools.PropertyGetter(typeof(SerializableRun), nameof(SerializableRun.GameMode));
         MethodInfo replacement = AccessTools.Method(typeof(ExtractionReconnectCompat), nameof(GetResumeScreenGameMode))!;
+#endif
 
         foreach (CodeInstruction instruction in instructions)
         {
-            if (gameModeGetter != null && instruction.Calls(gameModeGetter))
+            if (instruction.Calls(routeGetter))
             {
                 instruction.opcode = OpCodes.Call;
                 instruction.operand = replacement;
@@ -138,11 +162,15 @@ internal static class ExtractionReconnectCompat
         }
     }
 
+#if STS2_API_0_113_OR_LATER
+    private static bool UseCustomResumeScreen(SerializableRun run) => run.IsCustomGame && !IsExtractionRun(run);
+#else
     /// <summary>Returns Standard only for selecting the resume screen; the saved run's original mode remains intact.</summary>
     private static GameMode GetResumeScreenGameMode(SerializableRun run)
     {
         return IsExtractionRun(run) ? GameMode.Standard : run.GameMode;
     }
+#endif
 
     /// <summary>STS2-Game-Lobby owns a separate resume-screen factory, so bypass its custom-screen branch too.</summary>
     private static bool LanConnectPushLoadedRunScreenPrefix(
@@ -170,7 +198,7 @@ internal static class ExtractionReconnectCompat
 
         try
         {
-            ModelId extractionId = ModelDb.Modifier<ExtractionModifier>().Id;
+            ModelId extractionId = ModelDb.GetId<ExtractionModifier>();
             return run.Modifiers.Any(modifier => modifier.Id == extractionId);
         }
         catch (Exception ex)
